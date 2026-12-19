@@ -1,0 +1,541 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following Firestore collections:
+//
+// Collection: users
+// Document ID: {userId} (Firebase Auth UID)
+// Fields:
+//   - uid: string (required, immutable, must equal userId)
+//   - tnId: string (required, immutable, 4..20 chars)
+//   - username: string (required, 2..40 chars)
+//   - email: string (required, immutable, valid email <= 254 chars)
+//   - freeFireUid: string | null (optional, 1..30 chars)
+//   - phone: string | null (optional, 5..20 chars)
+//   - avatarUrl: string | null (optional, valid http/https URL <= 1024 chars)
+//   - emailVerified: bool (optional)
+//   - isAdmin: bool (optional, admin-only; never writable by non-admin)
+//   - isBanned: bool (optional, admin-only; false on client create)
+//   - banReason: string | null (optional, admin-only, 0..300 chars)
+//   - tournamentsJoined: int (optional, >= 0, server/admin managed)
+//   - totalWins: int (optional, >= 0, server/admin managed)
+//   - totalEarnings: number (optional, >= 0, server/admin managed)
+//   - createdContestsCount: int (optional, >= 0, server/admin managed)
+//   - referralCode: string (optional, 0..20 chars, immutable for non-admin)
+//   - referredBy: string | null (optional, 0..20 chars, immutable for non-admin)
+//   - favoriteTournamentIds: list (optional, <= 100 strings)
+//   - createdAt: timestamp (required, immutable)
+//
+// Collection: tournaments
+// Document ID: {tournamentId}
+// Fields:
+//   - title: string (required, 3..120 chars)
+//   - mode: string (required: 'freeFire' | 'loneWolf' | 'clashSquad')
+//   - subMode: string (required: 'solo' | 'duo' | 'squad' | 'oneVsOne' | 'twoVsTwo' | 'fourVsFour' | 'custom')
+//   - matchFormat: string (required, 1..80 chars)
+//   - description: string (required, 0..3000 chars)
+//   - rules: string (required, 0..5000 chars)
+//   - startTime: timestamp (required)
+//   - registrationCloseTime: timestamp (required)
+//   - prizePool: number (required, 0..10000000)
+//   - entryFee: number (required, 0..100000)
+//   - feePerTeam: bool (optional)
+//   - maxParticipants: int (required, 2..1000)
+//   - joinedCount: int (required, 0..maxParticipants)
+//   - teamSize: int (required, 1..10)
+//   - status: string (required: 'upcoming' | 'liveSoon' | 'ongoing' | 'completed' | 'cancelled')
+//   - approvalStatus: string (required: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED')
+//   - isUserContest: bool (optional)
+//   - isFeatured: bool (optional)
+//   - organizerId: string (required, 1..128 chars)
+//   - organizerName: string (required, 1..60 chars)
+//   - bannerUrl: string | null (optional, valid URL)
+//   - roomId: string | null (optional, 1..64 chars, admin-only)
+//   - roomPassword: string | null (optional, 1..64 chars, admin-only)
+//   - roomReleased: bool (optional, admin-only)
+//   - prizeDistribution: list (optional, <= 20 items)
+//   - createdAt: timestamp (required, immutable)
+//
+// Collection: contests
+// Document ID: {contestId}
+// Fields: Same schema as tournaments; creators may only create with
+//   approvalStatus == 'PENDING_APPROVAL' and cannot modify approved contests
+//   or privileged fields (approvalStatus, joinedCount, roomId, roomPassword, roomReleased).
+//
+// Collection: registrations
+// Document ID: {registrationId}
+// Fields: Server-managed via Cloud Functions; readable by registering user,
+//   contest organizer, or admin. All client writes forbidden.
+//
+// Collection: teams
+// Document ID: {teamId}
+// Fields:
+//   - ownerUid: string (required, immutable, must equal request.auth.uid)
+//   - name: string (required, 2..60 chars)
+//   - tag: string (required, 2..12 chars)
+//   - members: list (required, 1..6 team member maps)
+//   - createdAt: timestamp (required)
+//
+// Collection: matches
+// Document ID: {matchId}
+// Fields:
+//   - tournamentId, tournamentTitle, roundName, teamA, teamB, scoreA, scoreB,
+//     state, scheduledAt, winnerName (optional), createdAt (optional)
+//
+// Collection: results
+// Document ID: {resultId}
+// Fields:
+//   - rank, playerName, prizeWon, tournamentName, tournamentId (optional),
+//     userId (optional), createdAt
+//
+// Collection: wallet_balances
+// Document ID: {userId}
+// Fields: Server-managed ledger balance; readable by owner or admin; writes forbidden.
+//
+// Collection: transactions
+// Document ID: {txId}
+// Fields: Server-managed ledger entries; readable by owner or admin; writes forbidden.
+//
+// Collection: payment_requests & withdrawal_requests
+// Document ID: {requestId}
+// Fields: Server-managed via Cloud Functions; readable by owner or admin; writes forbidden.
+//
+// Collection: notifications
+// Document ID: {notificationId}
+// Fields:
+//   - userId: string (required, user UID or 'ALL')
+//   - title: string (required, 1..120 chars)
+//   - body: string (required, 1..1000 chars)
+//   - category: string (required: 'tournament' | 'wallet' | 'result' | 'announcement')
+//   - isRead: bool (required)
+//   - createdAt: timestamp (required, immutable)
+//
+// Collection: announcements
+// Document ID: {announcementId}
+// Fields:
+//   - title: string (required, 1..120 chars)
+//   - message: string (required, 1..3000 chars)
+//   - isPinned: bool (required)
+//   - createdAt: timestamp (required, immutable)
+//
+// Collection: admin_settings
+// Document ID: {docId} (e.g. 'global')
+// Fields:
+//   - esewaId, khaltiId, paymentInstructions, qrCodeInfo (optional),
+//     customCsFormatsEnabled, referralEnabled, referralBonusNpr, maintenanceMode (optional)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.admin == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(data, field, minLen, maxLen) {
+      return data[field] is string &&
+             data[field].size() >= minLen &&
+             data[field].size() <= maxLen;
+    }
+
+    function isValidNullableString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+             data[field] == null ||
+             (data[field] is string &&
+              data[field].size() >= minLen &&
+              data[field].size() <= maxLen);
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+             url.size() <= 1024 &&
+             (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isValidNullableUrl(data, field) {
+      return !(field in data) ||
+             data[field] == null ||
+             isValidUrl(data[field]);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUserSchema(data) {
+      return hasOnlyAllowedFields([
+               'uid', 'tnId', 'username', 'email', 'freeFireUid', 'phone',
+               'avatarUrl', 'emailVerified', 'isAdmin', 'isBanned', 'banReason',
+               'tournamentsJoined', 'totalWins', 'totalEarnings',
+               'createdContestsCount', 'referralCode', 'referredBy',
+               'favoriteTournamentIds', 'createdAt'
+             ]) &&
+             hasRequiredFields(['uid', 'username', 'email', 'createdAt']) &&
+             isValidString(data, 'uid', 1, 128) &&
+             isValidNullableString(data, 'tnId', 4, 20) &&
+             isValidString(data, 'username', 2, 40) &&
+             isValidEmail(data.email) &&
+             isValidNullableString(data, 'freeFireUid', 1, 30) &&
+             isValidNullableString(data, 'phone', 5, 20) &&
+             isValidNullableUrl(data, 'avatarUrl') &&
+             (!('emailVerified' in data) || data.emailVerified is bool) &&
+             (!('isAdmin' in data) || data.isAdmin is bool) &&
+             (!('isBanned' in data) || data.isBanned is bool) &&
+             isValidNullableString(data, 'banReason', 0, 300) &&
+             (!('tournamentsJoined' in data) || (data.tournamentsJoined is int && data.tournamentsJoined >= 0)) &&
+             (!('totalWins' in data) || (data.totalWins is int && data.totalWins >= 0)) &&
+             (!('totalEarnings' in data) || (data.totalEarnings is number && data.totalEarnings >= 0)) &&
+             (!('createdContestsCount' in data) || (data.createdContestsCount is int && data.createdContestsCount >= 0)) &&
+             isValidNullableString(data, 'referralCode', 0, 20) &&
+             isValidNullableString(data, 'referredBy', 0, 20) &&
+             (!('favoriteTournamentIds' in data) || isValidList(data.favoriteTournamentIds, 100)) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidTournament(data) {
+      return hasOnlyAllowedFields([
+               'title', 'mode', 'subMode', 'matchFormat', 'description', 'rules',
+               'startTime', 'registrationCloseTime', 'prizePool', 'entryFee',
+               'feePerTeam', 'maxParticipants', 'joinedCount', 'teamSize',
+               'status', 'approvalStatus', 'isUserContest', 'isFeatured',
+               'organizerId', 'organizerName', 'bannerUrl', 'roomId',
+               'roomPassword', 'roomReleased', 'prizeDistribution', 'createdAt'
+             ]) &&
+             hasRequiredFields([
+               'title', 'mode', 'subMode', 'matchFormat', 'description', 'rules',
+               'startTime', 'registrationCloseTime', 'prizePool', 'entryFee',
+               'maxParticipants', 'joinedCount', 'teamSize', 'status',
+               'approvalStatus', 'organizerId', 'organizerName', 'createdAt'
+             ]) &&
+             isValidString(data, 'title', 3, 120) &&
+             data.mode in ['freeFire', 'loneWolf', 'clashSquad'] &&
+             data.subMode in ['solo', 'duo', 'squad', 'oneVsOne', 'twoVsTwo', 'fourVsFour', 'custom'] &&
+             isValidString(data, 'matchFormat', 1, 80) &&
+             isValidString(data, 'description', 0, 3000) &&
+             isValidString(data, 'rules', 0, 5000) &&
+             data.startTime is timestamp &&
+             data.registrationCloseTime is timestamp &&
+             data.prizePool is number && data.prizePool >= 0 && data.prizePool <= 10000000 &&
+             data.entryFee is number && data.entryFee >= 0 && data.entryFee <= 100000 &&
+             (!('feePerTeam' in data) || data.feePerTeam is bool) &&
+             data.maxParticipants is int && data.maxParticipants >= 2 && data.maxParticipants <= 1000 &&
+             data.joinedCount is int && data.joinedCount >= 0 && data.joinedCount <= data.maxParticipants &&
+             data.teamSize is int && data.teamSize >= 1 && data.teamSize <= 10 &&
+             data.status in ['upcoming', 'liveSoon', 'ongoing', 'completed', 'cancelled'] &&
+             data.approvalStatus in ['PENDING_APPROVAL', 'APPROVED', 'REJECTED'] &&
+             (!('isUserContest' in data) || data.isUserContest is bool) &&
+             (!('isFeatured' in data) || data.isFeatured is bool) &&
+             isValidString(data, 'organizerId', 1, 128) &&
+             isValidString(data, 'organizerName', 1, 60) &&
+             isValidNullableUrl(data, 'bannerUrl') &&
+             isValidNullableString(data, 'roomId', 1, 64) &&
+             isValidNullableString(data, 'roomPassword', 1, 64) &&
+             (!('roomReleased' in data) || data.roomReleased is bool) &&
+             (!('prizeDistribution' in data) || isValidList(data.prizeDistribution, 20)) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidTeam(data) {
+      return hasOnlyAllowedFields(['ownerUid', 'name', 'tag', 'members', 'createdAt']) &&
+             hasRequiredFields(['ownerUid', 'name', 'tag', 'members', 'createdAt']) &&
+             isValidString(data, 'ownerUid', 1, 128) &&
+             isValidString(data, 'name', 2, 60) &&
+             isValidString(data, 'tag', 2, 12) &&
+             data.members is list && data.members.size() >= 1 && data.members.size() <= 6 &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidMatch(data) {
+      return hasOnlyAllowedFields([
+               'tournamentId', 'tournamentTitle', 'roundName', 'teamA', 'teamB',
+               'scoreA', 'scoreB', 'state', 'scheduledAt', 'winnerName', 'createdAt'
+             ]) &&
+             hasRequiredFields([
+               'tournamentId', 'tournamentTitle', 'roundName', 'teamA', 'teamB',
+               'scoreA', 'scoreB', 'state', 'scheduledAt'
+             ]) &&
+             isValidString(data, 'tournamentId', 1, 128) &&
+             isValidString(data, 'tournamentTitle', 1, 120) &&
+             isValidString(data, 'roundName', 1, 60) &&
+             isValidString(data, 'teamA', 1, 80) &&
+             isValidString(data, 'teamB', 1, 80) &&
+             data.scoreA is int && data.scoreA >= 0 && data.scoreA <= 10000 &&
+             data.scoreB is int && data.scoreB >= 0 && data.scoreB <= 10000 &&
+             data.state in ['upcoming', 'live', 'completed'] &&
+             data.scheduledAt is timestamp &&
+             isValidNullableString(data, 'winnerName', 1, 80) &&
+             (!('createdAt' in data) || data.createdAt is timestamp);
+    }
+
+    function isValidResult(data) {
+      return hasOnlyAllowedFields([
+               'rank', 'playerName', 'prizeWon', 'tournamentName',
+               'tournamentId', 'userId', 'createdAt'
+             ]) &&
+             hasRequiredFields(['rank', 'playerName', 'prizeWon', 'tournamentName', 'createdAt']) &&
+             data.rank is int && data.rank >= 1 && data.rank <= 100 &&
+             isValidString(data, 'playerName', 1, 80) &&
+             data.prizeWon is number && data.prizeWon >= 0 && data.prizeWon <= 10000000 &&
+             isValidString(data, 'tournamentName', 1, 120) &&
+             isValidNullableString(data, 'tournamentId', 1, 128) &&
+             isValidNullableString(data, 'userId', 1, 128) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return hasOnlyAllowedFields(['userId', 'title', 'body', 'category', 'isRead', 'createdAt']) &&
+             hasRequiredFields(['userId', 'title', 'body', 'category', 'isRead', 'createdAt']) &&
+             isValidString(data, 'userId', 1, 128) &&
+             isValidString(data, 'title', 1, 120) &&
+             isValidString(data, 'body', 1, 1000) &&
+             data.category in ['tournament', 'wallet', 'result', 'announcement'] &&
+             data.isRead is bool &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidAnnouncement(data) {
+      return hasOnlyAllowedFields(['title', 'message', 'isPinned', 'createdAt']) &&
+             hasRequiredFields(['title', 'message', 'isPinned', 'createdAt']) &&
+             isValidString(data, 'title', 1, 120) &&
+             isValidString(data, 'message', 1, 3000) &&
+             data.isPinned is bool &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidAdminSettings(data) {
+      return hasOnlyAllowedFields([
+               'esewaId', 'khaltiId', 'paymentInstructions', 'qrCodeInfo',
+               'customCsFormatsEnabled', 'referralEnabled', 'referralBonusNpr',
+               'maintenanceMode'
+             ]) &&
+             hasRequiredFields([
+               'esewaId', 'khaltiId', 'paymentInstructions',
+               'customCsFormatsEnabled', 'referralEnabled', 'referralBonusNpr'
+             ]) &&
+             isValidString(data, 'esewaId', 1, 120) &&
+             isValidString(data, 'khaltiId', 1, 120) &&
+             isValidString(data, 'paymentInstructions', 1, 2000) &&
+             isValidNullableString(data, 'qrCodeInfo', 0, 500) &&
+             data.customCsFormatsEnabled is bool &&
+             data.referralEnabled is bool &&
+             data.referralBonusNpr is number && data.referralBonusNpr >= 0 && data.referralBonusNpr <= 10000 &&
+             (!('maintenanceMode' in data) || data.maintenanceMode is bool);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Users: strict PII protection (owner or admin read only), safe profile updates only
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+
+      allow create: if isOwner(userId) &&
+                       isValidUserSchema(request.resource.data) &&
+                       request.resource.data.uid == userId &&
+                       !('isAdmin' in request.resource.data) &&
+                       (!('isBanned' in request.resource.data) || request.resource.data.isBanned == false) &&
+                       (!('totalWins' in request.resource.data) || request.resource.data.totalWins == 0) &&
+                       (!('totalEarnings' in request.resource.data) || request.resource.data.totalEarnings == 0) &&
+                       (!('tournamentsJoined' in request.resource.data) || request.resource.data.tournamentsJoined == 0) &&
+                       (!('createdContestsCount' in request.resource.data) || request.resource.data.createdContestsCount == 0);
+
+      allow update: if (isOwner(userId) &&
+                        isValidUserSchema(request.resource.data) &&
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                          'username', 'freeFireUid', 'phone', 'avatarUrl', 'favoriteTournamentIds'
+                        ])) ||
+                       (isAdmin() &&
+                        isValidUserSchema(request.resource.data) &&
+                        areImmutableFieldsUnchanged(['uid', 'createdAt']));
+
+      allow delete: if false;
+    }
+
+    // Tournaments: public read if APPROVED, or organizer/admin; admin-only writes
+    match /tournaments/{tournamentId} {
+      allow read: if resource.data.approvalStatus == 'APPROVED' ||
+                     (isSignedIn() && resource.data.organizerId == request.auth.uid) ||
+                     isAdmin();
+
+      allow create: if isAdmin() && isValidTournament(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidTournament(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if isAdmin();
+    }
+
+    // Contests (if separate from tournaments): creators cannot self-approve or edit approved prize/payment fields
+    match /contests/{contestId} {
+      allow read: if resource.data.approvalStatus == 'APPROVED' ||
+                     (isSignedIn() && resource.data.organizerId == request.auth.uid) ||
+                     isAdmin();
+
+      allow create: if (isAdmin() && isValidTournament(request.resource.data)) ||
+                       (isSignedIn() &&
+                        isValidTournament(request.resource.data) &&
+                        request.resource.data.organizerId == request.auth.uid &&
+                        request.resource.data.approvalStatus == 'PENDING_APPROVAL' &&
+                        request.resource.data.joinedCount == 0 &&
+                        (!('roomReleased' in request.resource.data) || request.resource.data.roomReleased == false) &&
+                        !('roomId' in request.resource.data) &&
+                        !('roomPassword' in request.resource.data));
+
+      allow update: if (isAdmin() &&
+                        isValidTournament(request.resource.data) &&
+                        areImmutableFieldsUnchanged(['createdAt', 'organizerId'])) ||
+                       (isSignedIn() &&
+                        resource.data.organizerId == request.auth.uid &&
+                        resource.data.approvalStatus == 'PENDING_APPROVAL' &&
+                        request.resource.data.approvalStatus == 'PENDING_APPROVAL' &&
+                        areImmutableFieldsUnchanged([
+                          'organizerId', 'createdAt', 'approvalStatus',
+                          'joinedCount', 'roomId', 'roomPassword', 'roomReleased'
+                        ]) &&
+                        isValidTournament(request.resource.data));
+
+      allow delete: if isAdmin();
+    }
+
+    // Registrations: readable by registering user, contest organizer, or admin; server-only writes
+    match /registrations/{registrationId} {
+      allow read: if isSignedIn() &&
+                     (resource.data.userId == request.auth.uid ||
+                      isAdmin() ||
+                      (exists(/databases/$(database)/documents/tournaments/$(resource.data.tournamentId)) &&
+                       get(/databases/$(database)/documents/tournaments/$(resource.data.tournamentId)).data.organizerId == request.auth.uid));
+      allow write: if false;
+    }
+
+    // Teams: users can CRUD their own teams
+    match /teams/{teamId} {
+      allow read: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() &&
+                       request.resource.data.ownerUid == request.auth.uid &&
+                       isValidTeam(request.resource.data);
+      allow update: if isSignedIn() &&
+                       resource.data.ownerUid == request.auth.uid &&
+                       areImmutableFieldsUnchanged(['ownerUid']) &&
+                       isValidTeam(request.resource.data);
+      allow delete: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // Matches & Results: readable by authenticated users; admin-only writes
+    match /matches/{matchId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() && isValidMatch(request.resource.data);
+      allow update: if isAdmin() && isValidMatch(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    match /results/{resultId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() && isValidResult(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidResult(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if isAdmin();
+    }
+
+    // Wallet Balances & Transactions: owner/admin read only; strictly server-only writes
+    match /wallet_balances/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow write: if false;
+    }
+
+    match /transactions/{txId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+
+    // Payment & Withdrawal Requests: owner/admin read only; strictly server-only writes
+    match /payment_requests/{requestId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+
+    match /withdrawal_requests/{requestId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+
+    // Notifications: user reads own or 'ALL' broadcast, updates only isRead on own
+    match /notifications/{notificationId} {
+      allow read: if isSignedIn() &&
+                     (resource.data.userId == request.auth.uid ||
+                      resource.data.userId == 'ALL' ||
+                      isAdmin());
+      allow create: if isAdmin() && isValidNotification(request.resource.data);
+      allow update: if (isSignedIn() &&
+                        resource.data.userId == request.auth.uid &&
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']) &&
+                        isValidNotification(request.resource.data)) ||
+                       (isAdmin() &&
+                        isValidNotification(request.resource.data) &&
+                        areImmutableFieldsUnchanged(['createdAt']));
+      allow delete: if isAdmin();
+    }
+
+    // Announcements: readable by authenticated users; admin-only writes
+    match /announcements/{announcementId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin() && isValidAnnouncement(request.resource.data);
+      allow update: if isAdmin() &&
+                       isValidAnnouncement(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if isAdmin();
+    }
+
+    // Admin Settings: readable by authenticated users; admin-only writes
+    match /admin_settings/{docId} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() && isValidAdminSettings(request.resource.data);
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Default Deny
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
