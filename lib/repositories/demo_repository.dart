@@ -57,7 +57,7 @@ class DemoRepository implements AppRepository {
   void _seedData() {
     final now = DateTime.now();
 
-    const player = AppUser(
+    final player = AppUser(
       uid: 'user_shadow',
       tnId: 'TN12345',
       username: 'ShadowGaming',
@@ -75,7 +75,7 @@ class DemoRepository implements AppRepository {
       createdAt: DateTime(2026, 1, 15),
     );
 
-    const admin = AppUser(
+    final admin = AppUser(
       uid: 'user_admin',
       tnId: 'TN00001',
       username: 'NepalAdmin',
@@ -88,7 +88,7 @@ class DemoRepository implements AppRepository {
       createdAt: DateTime(2025, 11, 1),
     );
 
-    const player2 = AppUser(
+    final player2 = AppUser(
       uid: 'user_ffking',
       tnId: 'TN88412',
       username: 'FF_King',

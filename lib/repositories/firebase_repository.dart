@@ -249,7 +249,7 @@ class FirebaseRepository implements AppRepository {
   Future<ActionResult<Tournament>> createUserContest(Tournament contest) async {
     try {
       final callable = _functions.httpsCallable('submitUserContest');
-      final res = await callable.call({
+      await callable.call({
         'title': contest.title,
         'mode': contest.mode.name,
         'subMode': contest.subMode.name,
